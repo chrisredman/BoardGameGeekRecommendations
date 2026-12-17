@@ -1,59 +1,41 @@
-"""Retrieves list of game ids from beefsack, parses them against bggXMLAPI2, creates HTML file"""
-import datetime
-import pandas as pd
-import numpy as np
-import bgg
-import beefsack
-import constants
+import argparse
+import os
+from datetime import date
+from pathlib import Path
+from xml.etree.ElementTree import ParseError
 
-sourceData = beefsack.Beefsack(datetime.date.today())
-masterFrame = sourceData.get_data()
-collection = bgg.BoardGameGeekCollection(constants.user_name)
-collection.getData()
-
-for game in collection.games_collection:
-    masterFrame.drop(masterFrame[masterFrame["Name"]==game].index,inplace=True)
- 
-ids = masterFrame['ID'].values.tolist()
-
-games = bgg.BoardGameGeekGames(ids)
-detailFrame = games.getData()
-
-detailFrame.drop(detailFrame[detailFrame["BestorRecommended"]==False].index,inplace=True)
-detailFrame.drop(detailFrame[detailFrame["Weight"]<constants.minComplexity].index,inplace=True)
-detailFrame.drop(detailFrame[detailFrame["Weight"]>constants.maxComplexity].index,inplace=True)
-detailFrame.drop(detailFrame[detailFrame["User Rating"]<constants.minRating].index,inplace=True)
-
-outputFrame = pd.merge(detailFrame,masterFrame[['ID','URL']],left_on=['ID'],right_on=['ID'],how='inner')
-
-unknownTitles = outputFrame.index[outputFrame['Name']=='Unknown'].tolist()
-
-for i in unknownTitles:
-     outputFrame.at[i,'Name'] = ' '+str(outputFrame.at[i,'URL']).replace(str(outputFrame.at[i,'ID']),"")
-     outputFrame.at[i,'Name'] = outputFrame.at[i,'Name'].replace("boardgame","")
-     outputFrame.at[i,'Name'] = outputFrame.at[i,'Name'].replace("/","")
-     outputFrame.at[i,'Name'] = outputFrame.at[i,'Name'].replace("-"," ")
-     
-
-outputFrame['Thumbnail'] = "<img src=\""+outputFrame['Thumbnail']+"\">"
-outputFrame['Name'] = "<a href=\"https://boardgamegeek.com"+outputFrame["URL"]+"\">"+outputFrame['Name']+"</a>"
-
-del outputFrame['BestorRecommended']
-del outputFrame['URL']
-del outputFrame['ID']
- 
+import config
+from bgg_client import BGG
+from exporters import export
+from rankings import candidates
+from recommendations import select
 
 
+def run(output, rankings_only=False):
+    today = date.today()
+    day, ranked = candidates(today)
+    print(f"{len(ranked)} candidates from {day}", flush=True)
+    if rankings_only:
+        return
+    client = BGG(os.getenv("BGG_API_TOKEN"))
+    owned = client.owned(config.USERNAME)
+    remaining = ranked.keys() - owned
+    print(f"Fetching details for {len(remaining)} unowned games", flush=True)
+    rows = select(client.games(remaining), ranked)
+    export(rows, output, today)
+    print(f"Saved {len(rows)} recommendations to {output}")
 
-outputFrame.to_csv(constants.outputDirectory+datetime.date.today().strftime("%Y-%m-%d")+".csv"
-                   ,index=False,encoding="utf-8")
-#html version
-html = outputFrame.to_html(index=False,justify='center')
-html = html.replace("&lt;","<")
-html = html.replace("&gt;",">")
-html = html.replace("<td><img","<td align=\"center\"><img")
-html = html.replace(">/boardgame/","")
-html =  html.encode('utf8')
-text_file = open(constants.outputDirectory+datetime.date.today().strftime("%Y-%m-%d")+".html", "wb")
-text_file.write(html)
-text_file.close()
+
+def main():
+    parser = argparse.ArgumentParser(description="Generate board game recommendations")
+    parser.add_argument("--output", type=Path, default=config.OUTPUT)
+    parser.add_argument("--rankings-only", action="store_true", help="Check rankings without BGG")
+    args = parser.parse_args()
+    try:
+        run(args.output, args.rankings_only)
+    except (OSError, RuntimeError, ValueError, KeyError, ParseError) as error:
+        parser.exit(1, f"Recommendation run failed: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
